@@ -23,9 +23,11 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.JsResult
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -62,7 +64,6 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
-import android.webkit.WebResourceResponse
 import android.webkit.WebStorage
 import android.widget.CheckBox
 import kotlin.concurrent.thread
@@ -203,15 +204,32 @@ class MainActivity : AppCompatActivity() {
                     CookieManager.getInstance().flush()
                 }
                 
-                // Automatically fallback to cache if there's a connection error
-                override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-                    if (request?.isForMainFrame == true) {
-                        view?.settings?.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                // NATIVE URL ENFORCER:
+                // Prevents client-side scripts from redirecting to /page/public/menu-kiosk or /menu-page
+                // and stripping the configured station/branch path parameters (/k01/kkdemo)
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val targetUrl = request?.url?.toString() ?: return false
+                    
+                    // If script tries to navigate to menu-kiosk or menu-page without path parameters:
+                    val isStrippedMenuKiosk = targetUrl.endsWith("/menu-kiosk") || targetUrl.endsWith("/menu-kiosk/")
+                    val isLegacyMenuPage = targetUrl.contains("/menu-page")
+                    
+                    if (isStrippedMenuKiosk || isLegacyMenuPage) {
+                        Log.w("MainActivity", "Native URL Enforcer: Intercepted stripped redirect ($targetUrl). Re-anchoring to configured mainUrl ($mainUrl)")
+                        view?.loadUrl(mainUrl)
+                        return true
                     }
+                    return false
                 }
             }
             
-            webChromeClient = WebChromeClient()
+            webChromeClient = object : WebChromeClient() {
+                // Suppress browser "Are you sure you want to leave this page?" popups
+                override fun onJsBeforeUnload(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                    result?.confirm()
+                    return true
+                }
+            }
             
             // Name the bridge something unique to avoid collisions
             addJavascriptInterface(kioskInterface, "_androidBridge")

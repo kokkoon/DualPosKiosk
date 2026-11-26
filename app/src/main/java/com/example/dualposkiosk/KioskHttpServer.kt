@@ -187,6 +187,56 @@ class KioskHttpServer(
                     }
                 }
 
+                // ====== LOCAL IN-STORE HUB RELAY ENDPOINTS ======
+
+                // 1. Submit order from Edge Kiosks to Master Hub: POST /hub/order
+                path == "/hub/order" && method == "POST" -> {
+                    val body = if (contentLength > 0) {
+                        val bodyChars = CharArray(contentLength)
+                        var totalRead = 0
+                        while (totalRead < contentLength) {
+                            val read = reader.read(bodyChars, totalRead, contentLength - totalRead)
+                            if (read == -1) break
+                            totalRead += read
+                        }
+                        String(bodyChars, 0, totalRead)
+                    } else ""
+
+                    try {
+                        val json = JSONObject(body)
+                        val orderId = json.optString("id", "hub_off_${System.currentTimeMillis()}")
+                        val orderNo = json.optString("orderNo", "HUB-OFF-${System.currentTimeMillis().toString().takeLast(4)}")
+                        
+                        // Enqueue to Master SQLite queue
+                        val db = OfflineOrderDb.getInstance(context)
+                        db.enqueueOrder(orderId, orderNo, body)
+
+                        // Trigger kitchen buzzer/light if alarm light is attached
+                        UsbAlarmLightManager.flashSlowGreen(context)
+
+                        Handler(Looper.getMainLooper()).post {
+                            Toast.makeText(context, "Hub: Received Order $orderNo", Toast.LENGTH_SHORT).show()
+                        }
+
+                        val resp = JSONObject().apply {
+                            put("success", true)
+                            put("orderId", orderId)
+                            put("orderNo", orderNo)
+                            put("message", "Order queued on Master Hub")
+                        }.toString()
+                        sendResponse(output, 200, "OK", "application/json", resp)
+                    } catch (e: Exception) {
+                        sendResponse(output, 400, "Bad Request", "application/json", "{\"error\":\"${e.message}\"}")
+                    }
+                }
+
+                // 2. Fetch pending KDS orders from Master Hub: GET /hub/kds/orders
+                path == "/hub/kds/orders" && method == "GET" -> {
+                    val db = OfflineOrderDb.getInstance(context)
+                    val pendingJson = db.getPendingOrders()
+                    sendResponse(output, 200, "OK", "application/json", pendingJson)
+                }
+
                 else -> {
                     sendResponse(output, 404, "Not Found", "application/json", "{\"error\":\"Not Found\"}")
                 }

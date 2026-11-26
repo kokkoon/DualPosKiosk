@@ -73,6 +73,7 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.URL
+import android.util.Log
 
 class MainActivity : AppCompatActivity() {
 
@@ -87,13 +88,15 @@ class MainActivity : AppCompatActivity() {
     private var tapCount = 0
     private var lastTapTime: Long = 0
 
-    // Embedded HTTP Network Print Server
+    // Embedded HTTP Network Print Server & mDNS Discovery
     private var printServer: KioskHttpServer? = null
+    private var nsdManager: NsdHubManager? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         prefs = getSharedPreferences("KioskSettings", MODE_PRIVATE)
+        nsdManager = NsdHubManager(this)
         
         // Derive initial startup URLs from the default station mode & parameters
         val initialUrls = generateUrls("reward", "demo", "demo", "all", "Kiosk")
@@ -168,6 +171,30 @@ class MainActivity : AppCompatActivity() {
                             "}, " +
                             "initEdcPayment: function(p) { " +
                             "if (window.androidKiosk && window.androidKiosk.initEdcPayment) { window.androidKiosk.initEdcPayment(typeof p === 'string' ? p : JSON.stringify(p)); } " +
+                            "}, " +
+                            "enqueueOrder: function(id, no, p) { " +
+                            "if (window.androidKiosk && window.androidKiosk.enqueueOfflineOrder) { return window.androidKiosk.enqueueOfflineOrder(id, no, typeof p === 'string' ? p : JSON.stringify(p)); } " +
+                            "return false; " +
+                            "}, " +
+                            "getPendingOrders: function() { " +
+                            "if (window.androidKiosk && window.androidKiosk.getPendingOfflineOrders) { return window.androidKiosk.getPendingOfflineOrders(); } " +
+                            "return '[]'; " +
+                            "}, " +
+                            "markOrderSynced: function(id) { " +
+                            "if (window.androidKiosk && window.androidKiosk.markOfflineOrderSynced) { return window.androidKiosk.markOfflineOrderSynced(id); } " +
+                            "return false; " +
+                            "}, " +
+                            "saveSnapshot: function(k, d) { " +
+                            "if (window.androidKiosk && window.androidKiosk.saveAppSnapshot) { return window.androidKiosk.saveAppSnapshot(k, typeof d === 'string' ? d : JSON.stringify(d)); } " +
+                            "return false; " +
+                            "}, " +
+                            "getSnapshot: function(k) { " +
+                            "if (window.androidKiosk && window.androidKiosk.getAppSnapshot) { return window.androidKiosk.getAppSnapshot(k); } " +
+                            "return '{}'; " +
+                            "}, " +
+                            "isUpdatePending: function() { " +
+                            "if (window.androidKiosk && window.androidKiosk.isUpdatePending) { return window.androidKiosk.isUpdatePending(); } " +
+                            "return false; " +
                             "} " +
                             "}; " +
                             "})()")
@@ -428,26 +455,62 @@ class MainActivity : AppCompatActivity() {
         }
 
         val printerPathLabel = TextView(this).apply { text = "Printer IP (Net/API) or Name (BT)" }
+
+        val pathInputLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         val printerPathInput = EditText(this).apply {
             hint = "192.168.1.100 or http://192.168.1.50:8080/print"
             setText(prefs.getString("printer_path", ""))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val autoDiscoverBtn = Button(this).apply {
+            text = "Auto-Detect Hub"
+            textSize = 11f
+            setPadding(16, 6, 16, 6)
+            visibility = View.GONE
+            setOnClickListener {
+                text = "Scanning..."
+                isEnabled = false
+                nsdManager?.discoverHub(
+                    timeoutMs = 4000,
+                    onFound = { ip, port ->
+                        runOnUiThread {
+                            printerPathInput.setText("http://$ip:$port/print")
+                            Toast.makeText(this@MainActivity, "Found Master Hub at $ip:$port!", Toast.LENGTH_SHORT).show()
+                            text = "Auto-Detect Hub"
+                            isEnabled = true
+                        }
+                    },
+                    onNotFound = {
+                        runOnUiThread {
+                            Toast.makeText(this@MainActivity, "No In-Store Hub found on Wi-Fi", Toast.LENGTH_LONG).show()
+                            text = "Auto-Detect Hub"
+                            isEnabled = true
+                        }
+                    }
+                )
+            }
+        }
+        pathInputLayout.addView(printerPathInput)
+        pathInputLayout.addView(autoDiscoverBtn)
 
-        // --- PRINT SERVER ROLE ---
+        // --- MASTER HUB / PRINT SERVER ROLE ---
         val printServerBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 10, 0, 8)
         }
         val serverIpLabel = TextView(this).apply {
             val ip = KioskHttpServer.getDeviceIpAddress(this@MainActivity)
-            text = "Endpoint: http://$ip:8080/print"
+            text = "Master Hub Endpoint: http://$ip:8080\n• Relays offline orders to local KDS\n• Dispatches USB/Network receipt printing"
             textSize = 12f
             setTextColor(Color.parseColor("#90CAF9"))
-            setPadding(36, 0, 0, 5)
+            setPadding(36, 4, 0, 5)
             visibility = if (prefs.getBoolean("print_server_role", false)) View.VISIBLE else View.GONE
         }
         val printServerCheckBox = CheckBox(this).apply {
-            text = "API Print Server Service (Port 8080)"
+            text = "Host as In-Store Master Hub (Port 8080)"
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             isChecked = prefs.getBoolean("print_server_role", false)
@@ -461,14 +524,14 @@ class MainActivity : AppCompatActivity() {
 
         tabPrinterView.addView(TextView(this).apply { text = "Print Method"; typeface = Typeface.DEFAULT_BOLD })
         tabPrinterView.addView(printMethodSpinner)
-        tabPrinterView.addView(TextView(this).apply { text = "Printer Connection"; setPadding(0, 8, 0, 0) })
+        tabPrinterView.addView(TextView(this).apply { text = "Printer / Hub Connection"; setPadding(0, 8, 0, 0) })
         tabPrinterView.addView(printerConnSpinner)
         tabPrinterView.addView(TextView(this).apply { text = "Printer Tech"; setPadding(0, 8, 0, 0) })
         tabPrinterView.addView(printerModeSpinner)
         tabPrinterView.addView(TextView(this).apply { text = "Paper Size"; setPadding(0, 8, 0, 0) })
         tabPrinterView.addView(paperSizeSpinner)
         tabPrinterView.addView(printerPathLabel)
-        tabPrinterView.addView(printerPathInput)
+        tabPrinterView.addView(pathInputLayout)
         tabPrinterView.addView(printServerBox)
 
         // ====== TAB 3: PAYMENT / EDC CONFIG ======
@@ -759,17 +822,18 @@ class MainActivity : AppCompatActivity() {
         printerConnSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 val selected = printerConnSpinner.selectedItem.toString()
+                autoDiscoverBtn.visibility = if (selected == "API") View.VISIBLE else View.GONE
                 if (selected == "Network" || selected == "Bluetooth" || selected == "API") {
+                    pathInputLayout.visibility = View.VISIBLE
                     printerPathLabel.visibility = View.VISIBLE
-                    printerPathInput.visibility = View.VISIBLE
                     printerPathLabel.text = when (selected) {
-                        "API" -> "Server URL (e.g. http://192.168.1.50:8080/print)"
+                        "API" -> "In-Store Master Hub URL (e.g. http://192.168.1.50:8080/print)"
                         "Network" -> "Printer IP Address"
                         else -> "Bluetooth Printer Name"
                     }
                 } else {
+                    pathInputLayout.visibility = View.GONE
                     printerPathLabel.visibility = View.GONE
-                    printerPathInput.visibility = View.GONE
                 }
                 updateAllStatuses()
             }
@@ -1635,14 +1699,23 @@ class MainActivity : AppCompatActivity() {
             }
         )
         printServer?.start()
+
+        // Register mDNS broadcast so edge kiosks/KDS auto-discover this master hub
+        nsdManager?.registerHubService(8080) { success ->
+            if (success) {
+                Log.i("MainActivity", "mDNS DualPosHub service registered on local network")
+            }
+        }
+
         val ip = KioskHttpServer.getDeviceIpAddress(this)
-        Toast.makeText(this, "Print Server Active on http://$ip:8080", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Master Hub Active on http://$ip:8080", Toast.LENGTH_SHORT).show()
     }
 
     fun stopPrintServer() {
         printServer?.stop()
         printServer = null
-        Toast.makeText(this, "Print Server Stopped", Toast.LENGTH_SHORT).show()
+        nsdManager?.unregisterHubService()
+        Toast.makeText(this, "Master Hub Stopped", Toast.LENGTH_SHORT).show()
     }
 
     private fun sendRawBytesToUsbPrinter(rawBytes: ByteArray): Boolean {

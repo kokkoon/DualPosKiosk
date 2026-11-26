@@ -124,6 +124,78 @@ class WebAppInterface(private val context: Context) {
         }
     }
 
+    // ====== OFFLINE DURABLE QUEUE & SNAPSHOT METHODS ======
+
+    /**
+     * Persists an offline order into crash-safe native SQLite storage.
+     */
+    @JavascriptInterface
+    fun enqueueOfflineOrder(id: String, orderNo: String, payloadJson: String): Boolean {
+        return OfflineOrderDb.getInstance(context).enqueueOrder(id, orderNo, payloadJson)
+    }
+
+    /**
+     * Retrieves all pending offline orders waiting to be synced to the cloud server.
+     * Returns JSON array string: [ { "id": "...", "orderNo": "...", "payload": "...", "createdAt": 12345 } ]
+     */
+    @JavascriptInterface
+    fun getPendingOfflineOrders(): String {
+        return OfflineOrderDb.getInstance(context).getPendingOrders()
+    }
+
+    /**
+     * Marks an order as synced after successful POST to the cloud server.
+     */
+    @JavascriptInterface
+    fun markOfflineOrderSynced(id: String): Boolean {
+        return OfflineOrderDb.getInstance(context).markOrderSynced(id, removeOnSync = true)
+    }
+
+    /**
+     * Saves a snapshot of menu, categories, or outlet profile into native SQLite.
+     * key: e.g. 'menu_config', 'categories', 'outlet_profile'
+     */
+    @JavascriptInterface
+    fun saveAppSnapshot(key: String, dataJson: String): Boolean {
+        return OfflineOrderDb.getInstance(context).saveSnapshot(key, dataJson)
+    }
+
+    /**
+     * Loads a stored snapshot when booting offline.
+     */
+    @JavascriptInterface
+    fun getAppSnapshot(key: String): String {
+        return OfflineOrderDb.getInstance(context).getSnapshot(key)
+    }
+
+    /**
+     * Returns the local In-Store Hub role and address information to webview JavaScript.
+     * { "isHub": true/false, "hubIp": "192.168.1.50", "localIp": "192.168.1.62", "port": 8080 }
+     */
+    @JavascriptInterface
+    fun getHubInfo(): String {
+        val prefs = context.getSharedPreferences("KioskSettings", Context.MODE_PRIVATE)
+        val isHub = prefs.getBoolean("print_server_role", false)
+        val localIp = KioskHttpServer.getDeviceIpAddress(context)
+        val configuredHub = prefs.getString("printer_path", "") ?: ""
+
+        val json = JSONObject().apply {
+            put("isHub", isHub)
+            put("localIp", localIp)
+            put("port", 8080)
+            put("hubEndpoint", if (isHub) "http://$localIp:8080" else configuredHub)
+        }
+        return json.toString()
+    }
+
+    /**
+     * Checks if the background worker has downloaded a newer HTML version from the server.
+     */
+    @JavascriptInterface
+    fun isUpdatePending(): Boolean {
+        return WebAssetCache.isNewHtmlVersionAvailable
+    }
+
     private fun isPrinter(device: UsbDevice): Boolean {
         // Standard USB Printer Class is 7
         return device.deviceClass == 7 || device.getInterface(0).interfaceClass == 7

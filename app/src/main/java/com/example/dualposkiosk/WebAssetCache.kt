@@ -2,7 +2,6 @@ package com.example.dualposkiosk
 
 import android.content.Context
 import android.util.Log
-import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import java.io.ByteArrayInputStream
@@ -15,6 +14,10 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
+// High-Speed Flash Disk Cache for DualPosKiosk:
+// 1. HTML Main Frame Documents: Stale-While-Revalidate with background ETag validation (<5ms offline boot).
+// 2. Static Assets (JS bundles, CSS, Fonts, Images): Cache-First (<5ms instant load).
+// 3. Pure pass-through for transactional APIs (/endpoint, /socket.io) - orders handled via SQLite.
 object WebAssetCache {
 
     private const val TAG = "WebAssetCache"
@@ -40,6 +43,10 @@ object WebAssetCache {
         trimCacheIfNeeded()
     }
 
+    /**
+     * Maps URLs to explicit MIME types.
+     * Supports images, webp, svg, fonts, javascript bundles, and css stylesheets.
+     */
     private fun getMimeType(url: String): String? {
         val cleanUrl = url.substringBefore('?').substringBefore('#').lowercase()
         return when {
@@ -67,7 +74,7 @@ object WebAssetCache {
             val md = MessageDigest.getInstance("MD5")
             val digest = md.digest(url.toByteArray())
             digest.joinToString("") { "%02x".format(it) }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             url.hashCode().toString()
         }
     }
@@ -97,99 +104,13 @@ object WebAssetCache {
         val urlStr = uri.toString()
         val targetDir = cacheDir ?: return null
 
-        // 1. NEVER intercept transactional order APIs, payments, or WebSockets
-        if (urlStr.contains("/endpoint/order") || urlStr.contains("/socket.io/") || urlStr.contains("/api/order")) {
+        // 1. NEVER intercept REST API calls, payments, or WebSockets
+        if (urlStr.contains("/endpoint/") || urlStr.contains("/socket.io/") || urlStr.contains("/api/order")) {
             return null
         }
 
-        // Check if this is the top-level HTML page navigation:
         val cleanUrl = urlStr.substringBefore('?').substringBefore('#')
         val isHtmlDoc = request.isForMainFrame || cleanUrl.endsWith(".html")
-
-        // =========================================================================
-        // CASE 0: BOOTSTRAP API & SCHEMA CACHING (JSON ONLY)
-        // Must NEVER match the main HTML document!
-        // =========================================================================
-        val isBootstrapApi = !isHtmlDoc && (
-                urlStr.contains("/api/getUserInfo") ||
-                urlStr.contains("/api/get-app-env") ||
-                urlStr.contains("/api/page") ||
-                urlStr.contains("69a633ac") ||
-                urlStr.contains("6a435692")
-        )
-        if (isBootstrapApi) {
-            val cacheKey = hashUrl(urlStr)
-            val cachedJsonFile = File(targetDir, "api_$cacheKey.json")
-
-            // 1. If offline and cached file exists: serve immediately
-            if (cachedJsonFile.exists() && cachedJsonFile.length() > 0) {
-                return try {
-                    val stream = FileInputStream(cachedJsonFile)
-                    val headers = mapOf(
-                        "Content-Type" to "application/json; charset=utf-8",
-                        "Access-Control-Allow-Origin" to "*",
-                        "Cache-Control" to "no-cache"
-                    )
-                    WebResourceResponse("application/json", "UTF-8", 200, "OK", headers, stream)
-                } catch (_: Exception) {
-                    null
-                }
-            }
-
-            // 2. Fetch with CookieManager cookies to ensure we capture the authenticated response
-            try {
-                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 4000
-                    readTimeout = 4000
-                    setRequestProperty("User-Agent", "DualPosKiosk-Bootstrap")
-                    
-                    // Attach webview cookies
-                    val cookies = CookieManager.getInstance().getCookie(urlStr)
-                    if (!cookies.isNullOrEmpty()) {
-                        setRequestProperty("Cookie", cookies)
-                    }
-
-                    request.requestHeaders?.forEach { (k, v) ->
-                        if (!k.equals("Host", ignoreCase = true) && !k.equals("Cookie", ignoreCase = true)) {
-                            setRequestProperty(k, v)
-                        }
-                    }
-                }
-
-                if (conn.responseCode == 200) {
-                    val bytes = conn.inputStream.use { it.readBytes() }
-                    if (bytes.isNotEmpty()) {
-                        FileOutputStream(cachedJsonFile).use { it.write(bytes) }
-                        Log.i(TAG, "Cached bootstrap API to disk: $urlStr (${bytes.size} bytes)")
-                        val headers = mapOf(
-                            "Content-Type" to "application/json; charset=utf-8",
-                            "Access-Control-Allow-Origin" to "*",
-                            "Cache-Control" to "no-cache"
-                        )
-                        return WebResourceResponse("application/json", "UTF-8", 200, "OK", headers, ByteArrayInputStream(bytes))
-                    }
-                }
-            } catch (_: Exception) {}
-
-            // 3. OFFLINE GUARANTEE: If offline and no cache exists, return a dummy success JSON
-            // so React/Axios NEVER crashes with ERR_INTERNET_DISCONNECTED or 'Something is worng'!
-            val fallbackJson = if (urlStr.contains("getUserInfo")) {
-                "{\"status\":true,\"res\":1,\"data\":{\"role\":\"public\",\"authenticated\":true}}".toByteArray(Charsets.UTF_8)
-            } else {
-                "{\"status\":true,\"data\":{}}".toByteArray(Charsets.UTF_8)
-            }
-            val headers = mapOf("Content-Type" to "application/json; charset=utf-8", "Access-Control-Allow-Origin" to "*")
-            return WebResourceResponse("application/json", "UTF-8", 200, "OK", headers, ByteArrayInputStream(fallbackJson))
-        }
-
-        // Suppress crash-notify while offline so it doesn't cause uncaught console errors
-        if (urlStr.contains("system-crash-notify")) {
-            val emptyJson = "{}".toByteArray(Charsets.UTF_8)
-            val headers = mapOf("Content-Type" to "application/json; charset=utf-8", "Access-Control-Allow-Origin" to "*")
-            return WebResourceResponse("application/json", "UTF-8", 200, "OK", headers,
-                ByteArrayInputStream(emptyJson)
-            )
-        }
 
         // =========================================================================
         // CASE A: HTML MAIN FRAME DOCUMENT (Stale-While-Revalidate + Background ETag)
@@ -212,7 +133,7 @@ object WebAssetCache {
                         "Cache-Control" to "no-cache"
                     )
                     WebResourceResponse("text/html", "UTF-8", 200, "OK", headers, stream)
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     null
                 }
             }
@@ -261,7 +182,7 @@ object WebAssetCache {
                     "Cache-Control" to "max-age=31536000, immutable"
                 )
                 WebResourceResponse(mimeType, "UTF-8", 200, "OK", headers, stream)
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 null
             }
         }
@@ -287,7 +208,7 @@ object WebAssetCache {
                     thread {
                         try {
                             FileOutputStream(cachedFile).use { it.write(bytes) }
-                        } catch (e: Exception) {}
+                        } catch (_: Exception) {}
                     }
                     val headers = mapOf(
                         "Content-Type" to mimeType,
@@ -304,7 +225,7 @@ object WebAssetCache {
                     )
                 }
             }
-        } catch (e: Exception) {}
+        } catch (_: Exception) {}
 
         // Fallback to Chromium network stack
         return null
@@ -350,7 +271,7 @@ object WebAssetCache {
                         }
                     }
                 }
-            } catch (e: Exception) {}
+            } catch (_: Exception) {}
         }
     }
 

@@ -886,7 +886,7 @@ class MainActivity : AppCompatActivity() {
                 val testHtml = "<html><body style='text-align:center;'><h1>Test Print Success</h1><p>The Android Print system is working correctly via $pType!</p></body></html>"
 
                 if (isSilent) {
-                    printHtmlSilently(testHtml, pPath)
+                    printHtmlSilently(testHtml, pPath, pType)
                 } else {
                     printHtml(testHtml)
                 }
@@ -1285,7 +1285,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    fun printHtmlSilently(htmlContent: String, ip: String) {
+    fun printHtmlSilently(htmlContent: String, ip: String, overrideType: String? = null) {
         runOnUiThread {
             val density = resources.displayMetrics.density
             val paperSize = prefs.getString("paper_size", "80mm")
@@ -1384,7 +1384,7 @@ class MainActivity : AppCompatActivity() {
                                 
                                 val trimmedBitmap = trimBitmap(scaledBitmap)
                                 
-                                val pType = prefs.getString("printer_type", "Network")
+                                val pType = overrideType ?: prefs.getString("printer_type", "Network") ?: "Network"
                                 when (pType) {
                                     "Network" -> sendBitmapToNetworkPrinter(trimmedBitmap, ip)
                                     "USB" -> sendBitmapToUsbPrinter(trimmedBitmap)

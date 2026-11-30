@@ -4,35 +4,30 @@ import android.content.Context
 import android.util.Log
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
-import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
-// High-Speed Flash Disk Cache for DualPosKiosk:
-// 1. HTML Main Frame Documents: Stale-While-Revalidate with background ETag validation (<5ms offline boot).
-// 2. Static Assets (JS bundles, CSS, Fonts, Images): Cache-First (<5ms instant load).
-// 3. Pure pass-through for transactional APIs (/endpoint, /socket.io) - orders handled via SQLite.
+/**
+ * Pure-Image & Font Asset Cache (Restored from stable v1.3.13):
+ * - NEVER intercepts or interferes with HTML documents or APIs.
+ * - Standard Chromium networking handles 100% of HTML and scripts.
+ * - Caches static images, webp, and fonts to local flash storage (<5ms).
+ */
 object WebAssetCache {
 
     private const val TAG = "WebAssetCache"
     private const val CACHE_DIR_NAME = "pos_asset_cache"
-    private const val MAX_CACHE_SIZE_BYTES = 300L * 1024 * 1024 // 300 MB disk limit
+    private const val MAX_CACHE_SIZE_BYTES = 250L * 1024 * 1024 // 250 MB disk cache limit
 
     private var cacheDir: File? = null
 
-    // Tracks ETags and Last-Modified headers for HTML pages
-    private val htmlEtagMap = ConcurrentHashMap<String, String>()
-    private val htmlLastModifiedMap = ConcurrentHashMap<String, String>()
-
     @Volatile
     var isNewHtmlVersionAvailable = false
-        private set
 
     fun init(context: Context) {
         val dir = File(context.cacheDir, CACHE_DIR_NAME)
@@ -43,18 +38,12 @@ object WebAssetCache {
         trimCacheIfNeeded()
     }
 
-    /**
-     * Maps URLs to explicit MIME types.
-     * Supports images, webp, svg, fonts, javascript bundles, and css stylesheets.
-     */
     private fun getMimeType(url: String): String? {
         val cleanUrl = url.substringBefore('?').substringBefore('#').lowercase()
         return when {
-            cleanUrl.endsWith(".js") || cleanUrl.contains("/script/") -> "application/javascript"
-            cleanUrl.endsWith(".css") -> "text/css"
-            cleanUrl.endsWith(".webp") -> "image/webp"
             cleanUrl.endsWith(".png") -> "image/png"
             cleanUrl.endsWith(".jpg") || cleanUrl.endsWith(".jpeg") -> "image/jpeg"
+            cleanUrl.endsWith(".webp") -> "image/webp"
             cleanUrl.endsWith(".svg") -> "image/svg+xml"
             cleanUrl.endsWith(".gif") -> "image/gif"
             cleanUrl.endsWith(".ico") -> "image/x-icon"
@@ -62,9 +51,6 @@ object WebAssetCache {
             cleanUrl.endsWith(".woff") -> "font/woff"
             cleanUrl.endsWith(".ttf") -> "font/ttf"
             cleanUrl.endsWith(".otf") -> "font/otf"
-            url.contains(".webp", ignoreCase = true) -> "image/webp"
-            url.contains(".png", ignoreCase = true) -> "image/png"
-            url.contains(".jpg", ignoreCase = true) || url.contains(".jpeg", ignoreCase = true) -> "image/jpeg"
             else -> null
         }
     }
@@ -87,9 +73,6 @@ object WebAssetCache {
                     dir.deleteRecursively()
                     dir.mkdirs()
                 }
-                htmlEtagMap.clear()
-                htmlLastModifiedMap.clear()
-                isNewHtmlVersionAvailable = false
                 Log.i(TAG, "Asset cache cleared")
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to clear asset cache: ${e.message}")
@@ -102,183 +85,52 @@ object WebAssetCache {
 
         val uri = request.url ?: return null
         val urlStr = uri.toString()
+
+        // ONLY cache static media (images, fonts) - NEVER intercept HTML / API / dynamic scripts
+        val mimeType = getMimeType(urlStr) ?: return null
         val targetDir = cacheDir ?: return null
 
-        // 1. NEVER intercept REST API calls, payments, or WebSockets
-        if (urlStr.contains("/endpoint/") || urlStr.contains("/socket.io/") || urlStr.contains("/api/order")) {
-            return null
-        }
-
-        val cleanUrl = urlStr.substringBefore('?').substringBefore('#')
-        val isHtmlDoc = request.isForMainFrame || cleanUrl.endsWith(".html")
-
-        // =========================================================================
-        // CASE A: HTML MAIN FRAME DOCUMENT (Stale-While-Revalidate + Background ETag)
-        // With Universal SPA Fallback when offline
-        // =========================================================================
-        if (isHtmlDoc) {
-            val cacheKey = hashUrl(urlStr)
-            val cachedHtmlFile = File(targetDir, "doc_$cacheKey.html")
-
-            // Always trigger background ETag check when device is online
-            checkAndUpdateHtmlInBackground(urlStr, cachedHtmlFile)
-
-            // 1. Direct hit for this specific URL: Serve immediately if valid (>250 bytes)
-            if (cachedHtmlFile.exists()) {
-                if (cachedHtmlFile.length() > 250) {
-                    return try {
-                        val stream = FileInputStream(cachedHtmlFile)
-                        val headers = mapOf(
-                            "Content-Type" to "text/html; charset=utf-8",
-                            "Access-Control-Allow-Origin" to "*",
-                            "Cache-Control" to "no-cache"
-                        )
-                        WebResourceResponse("text/html", "UTF-8", 200, "OK", headers, stream)
-                    } catch (_: Exception) {
-                        null
-                    }
-                } else {
-                    // Corrupted or truncated file: delete immediately so it doesn't cause a white screen
-                    Log.w(TAG, "Purging truncated HTML cache file: ${cachedHtmlFile.name} (${cachedHtmlFile.length()} bytes)")
-                    cachedHtmlFile.delete()
-                }
-            }
-
-            // 2. Offline SPA Fallback: If device is offline (or on unexpected redirect like /menu-page),
-            // serve the most recently cached kiosk shell so Chromium NEVER crashes to ERR_INTERNET_DISCONNECTED!
-            val latestCachedDoc = targetDir.listFiles()
-                ?.filter { it.name.startsWith("doc_") && it.name.endsWith(".html") && it.length() > 250 }
-                ?.maxByOrNull { it.lastModified() }
-
-            if (latestCachedDoc != null && latestCachedDoc.exists()) {
-                return try {
-                    Log.i(TAG, "Offline SPA Fallback: Serving ${latestCachedDoc.name} for $urlStr")
-                    val stream = FileInputStream(latestCachedDoc)
-                    val headers = mapOf(
-                        "Content-Type" to "text/html; charset=utf-8",
-                        "Access-Control-Allow-Origin" to "*",
-                        "Cache-Control" to "no-cache"
-                    )
-                    WebResourceResponse("text/html", "UTF-8", 200, "OK", headers, stream)
-                } catch (_: Exception) {
-                    null
-                }
-            }
-
-            // First cold boot without cache: let Chromium fetch live
-            return null
-        }
-
-        // =========================================================================
-        // CASE B: STATIC ASSETS (.js, .css, .webp, .png, .jpg, fonts) -> CACHE-FIRST
-        // =========================================================================
-        val mimeType = getMimeType(urlStr) ?: return null
-
         val cacheKey = hashUrl(urlStr)
-        val ext = urlStr.substringBefore('?').substringAfterLast('.', "dat")
+        val ext = urlStr.substringBefore('?').substringAfterLast('.', "")
         val cachedFile = File(targetDir, "$cacheKey.$ext")
 
-        // 1. CACHE HIT: Serve directly from flash storage without contacting server!
+        // 1. HIT: Serve directly from fast flash storage (< 5ms)
         if (cachedFile.exists() && cachedFile.length() > 0) {
             return try {
                 val stream = FileInputStream(cachedFile)
                 val headers = mapOf(
-                    "Content-Type" to mimeType,
                     "Access-Control-Allow-Origin" to "*",
-                    "Cache-Control" to "max-age=31536000, immutable"
+                    "Cache-Control" to "max-age=2592000, public"
                 )
                 WebResourceResponse(mimeType, "UTF-8", 200, "OK", headers, stream)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed reading cached file: ${e.message}")
                 null
             }
         }
 
-        // 2. CACHE MISS: Fetch once, cache to disk, and stream response
-        try {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 7000
-                readTimeout = 10000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "DualPosKiosk-AssetCache")
-                request.requestHeaders?.forEach { (k, v) ->
-                    if (!k.equals("Host", ignoreCase = true)) {
-                        setRequestProperty(k, v)
-                    }
-                }
-            }
-
-            if (conn.responseCode == 200) {
-                val inStream = conn.inputStream
-                val bytes = inStream.readBytes()
-                if (bytes.isNotEmpty()) {
-                    thread {
-                        try {
-                            FileOutputStream(cachedFile).use { it.write(bytes) }
-                        } catch (_: Exception) {}
-                    }
-                    val headers = mapOf(
-                        "Content-Type" to mimeType,
-                        "Access-Control-Allow-Origin" to "*",
-                        "Cache-Control" to "max-age=31536000, immutable"
-                    )
-                    return WebResourceResponse(
-                        mimeType,
-                        "UTF-8",
-                        200,
-                        "OK",
-                        headers,
-                        ByteArrayInputStream(bytes)
-                    )
-                }
-            }
-        } catch (_: Exception) {}
-
-        // Fallback to Chromium network stack
-        return null
-    }
-
-    /**
-     * Checks server for new HTML version using HTTP ETag / If-None-Match in the background.
-     */
-    private fun checkAndUpdateHtmlInBackground(urlStr: String, cachedFile: File) {
+        // 2. MISS: Download in a background thread to cache for NEXT time,
+        // but return NULL immediately so Chromium native network stack fetches in parallel via HTTP/2
+        // without blocking the WebView loader thread!
         thread {
             try {
                 val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 5000
-                    readTimeout = 5000
-                    setRequestProperty("User-Agent", "DualPosKiosk-BackgroundValidator")
-
-                    // Send conditional headers if we have previous metadata
-                    htmlEtagMap[urlStr]?.let { etag ->
-                        setRequestProperty("If-None-Match", etag)
-                    }
-                    htmlLastModifiedMap[urlStr]?.let { lastMod ->
-                        setRequestProperty("If-Modified-Since", lastMod)
-                    }
+                    connectTimeout = 7000
+                    readTimeout = 10000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "DualPosKiosk-AssetCache")
                 }
-
-                val code = conn.responseCode
-                if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
-                    Log.d(TAG, "HTML is up-to-date (HTTP 304 Not Modified)")
-                    return@thread
-                }
-
-                if (code == HttpURLConnection.HTTP_OK) {
-                    conn.getHeaderField("ETag")?.let { htmlEtagMap[urlStr] = it }
-                    conn.getHeaderField("Last-Modified")?.let { htmlLastModifiedMap[urlStr] = it }
-
-                    val newBytes = conn.inputStream.use { it.readBytes() }
-                    if (newBytes.isNotEmpty()) {
-                        val tempFile = File(cachedFile.parentFile, "${cachedFile.name}.tmp")
-                        FileOutputStream(tempFile).use { it.write(newBytes) }
-                        if (tempFile.renameTo(cachedFile)) {
-                            Log.i(TAG, "New HTML version downloaded and saved to disk")
-                            isNewHtmlVersionAvailable = true
+                if (conn.responseCode == 200) {
+                    conn.inputStream.use { input ->
+                        FileOutputStream(cachedFile).use { output ->
+                            input.copyTo(output)
                         }
                     }
                 }
             } catch (_: Exception) {}
         }
+
+        return null
     }
 
     private fun trimCacheIfNeeded() {

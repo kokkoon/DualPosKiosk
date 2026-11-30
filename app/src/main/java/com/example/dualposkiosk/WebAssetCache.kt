@@ -123,25 +123,31 @@ object WebAssetCache {
             // Always trigger background ETag check when device is online
             checkAndUpdateHtmlInBackground(urlStr, cachedHtmlFile)
 
-            // 1. Direct hit for this specific URL: Serve immediately (<5ms)
-            if (cachedHtmlFile.exists() && cachedHtmlFile.length() > 0) {
-                return try {
-                    val stream = FileInputStream(cachedHtmlFile)
-                    val headers = mapOf(
-                        "Content-Type" to "text/html; charset=utf-8",
-                        "Access-Control-Allow-Origin" to "*",
-                        "Cache-Control" to "no-cache"
-                    )
-                    WebResourceResponse("text/html", "UTF-8", 200, "OK", headers, stream)
-                } catch (_: Exception) {
-                    null
+            // 1. Direct hit for this specific URL: Serve immediately if valid (>250 bytes)
+            if (cachedHtmlFile.exists()) {
+                if (cachedHtmlFile.length() > 250) {
+                    return try {
+                        val stream = FileInputStream(cachedHtmlFile)
+                        val headers = mapOf(
+                            "Content-Type" to "text/html; charset=utf-8",
+                            "Access-Control-Allow-Origin" to "*",
+                            "Cache-Control" to "no-cache"
+                        )
+                        WebResourceResponse("text/html", "UTF-8", 200, "OK", headers, stream)
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    // Corrupted or truncated file: delete immediately so it doesn't cause a white screen
+                    Log.w(TAG, "Purging truncated HTML cache file: ${cachedHtmlFile.name} (${cachedHtmlFile.length()} bytes)")
+                    cachedHtmlFile.delete()
                 }
             }
 
             // 2. Offline SPA Fallback: If device is offline (or on unexpected redirect like /menu-page),
             // serve the most recently cached kiosk shell so Chromium NEVER crashes to ERR_INTERNET_DISCONNECTED!
             val latestCachedDoc = targetDir.listFiles()
-                ?.filter { it.name.startsWith("doc_") && it.name.endsWith(".html") && it.length() > 0 }
+                ?.filter { it.name.startsWith("doc_") && it.name.endsWith(".html") && it.length() > 250 }
                 ?.maxByOrNull { it.lastModified() }
 
             if (latestCachedDoc != null && latestCachedDoc.exists()) {

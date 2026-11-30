@@ -104,6 +104,17 @@ class MainActivity : AppCompatActivity() {
         val mainUrl = prefs.getString("main_url", initialUrls.first) ?: initialUrls.first
         val secondaryUrl = prefs.getString("sec_url", initialUrls.second) ?: initialUrls.second
 
+        // Auto-purge stale cache on version upgrade to prevent white screens from legacy cached files
+        val lastCachedVer = prefs.getInt("cached_app_version", 0)
+        val currentVerCode = try {
+            packageManager.getPackageInfo(packageName, 0).versionCode
+        } catch (_: Exception) { 44 }
+
+        if (lastCachedVer < currentVerCode) {
+            WebAssetCache.clear(this)
+            prefs.edit().putInt("cached_app_version", currentVerCode).apply()
+        }
+
         // Initialize High-Speed Disk Asset Cache
         WebAssetCache.init(this)
 
@@ -130,6 +141,7 @@ class MainActivity : AppCompatActivity() {
                 allowFileAccess = true
                 loadWithOverviewMode = true
                 useWideViewPort = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 userAgentString = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36"
             }
             

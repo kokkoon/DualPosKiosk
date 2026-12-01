@@ -286,9 +286,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupSecondaryDisplay(url: String) {
+        val isDualEnabled = prefs.getBoolean("enable_dual_display", false)
         val displayManager = getSystemService(DISPLAY_SERVICE) as DisplayManager
         val presentationDisplays = displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
 
+        if (!isDualEnabled) {
+            // SINGLE SCREEN MODE: Dismiss secondary presentation
+            secondaryPresentation?.dismiss()
+            secondaryPresentation = null
+
+            // If running on a board with a phantom internal display (like Rockchip LVDS)
+            // and the user connects via HDMI, route the main kiosk view onto the presentation display!
+            if (presentationDisplays.isNotEmpty()) {
+                val customerDisplay = presentationDisplays[0]
+                val mainUrl = prefs.getString("main_url", url) ?: url
+                Log.i("MainActivity", "Single screen on external display detected. Showing main kiosk on ${customerDisplay.name}")
+                secondaryPresentation = SecondaryDisplay(this, customerDisplay, mainUrl)
+                secondaryPresentation?.show()
+            }
+            return
+        }
+
+        // DUAL SCREEN MODE: Main on built-in, secondary (KDS/Customer) on presentation display
         if (presentationDisplays.isNotEmpty()) {
             val customerDisplay = presentationDisplays[0]
             secondaryPresentation = SecondaryDisplay(this, customerDisplay, url)
@@ -427,6 +446,14 @@ class MainActivity : AppCompatActivity() {
         val stationInput = EditText(this).apply { hint = "Station"; setText(prefs.getString("station", "demo")) }
         val branchInput = EditText(this).apply { hint = "Branch"; setText(prefs.getString("branch", "demo")) }
 
+        val dualDisplayCheckBox = CheckBox(this).apply {
+            text = "Enable Dual Screen (Secondary Display)"
+            typeface = Typeface.DEFAULT_BOLD
+            isChecked = prefs.getBoolean("enable_dual_display", false)
+            setTextColor(Color.WHITE)
+            setPadding(0, 10, 0, 10)
+        }
+
         tabGeneralView.addView(TextView(this).apply { text = "Station Mode"; typeface = Typeface.DEFAULT_BOLD })
         tabGeneralView.addView(modeSpinner)
         tabGeneralView.addView(TextView(this).apply { text = "Tenant ID"; setPadding(0, 10, 0, 0) })
@@ -437,6 +464,7 @@ class MainActivity : AppCompatActivity() {
         tabGeneralView.addView(branchInput)
         tabGeneralView.addView(kitchenLabel)
         tabGeneralView.addView(kitchenInput)
+        tabGeneralView.addView(dualDisplayCheckBox)
 
         // ====== TAB 2: PRINTER CONFIG ======
         val tabPrinterView = LinearLayout(this).apply {
@@ -1072,6 +1100,7 @@ class MainActivity : AppCompatActivity() {
                 val pSize = paperSizeSpinner.selectedItem.toString()
                 val pPath = sanitize(printerPathInput.text.toString())
                 val isServerRole = printServerCheckBox.isChecked
+                val isDualEnabled = dualDisplayCheckBox.isChecked
 
                 val edcModel = edcModelSpinner.selectedItem.toString()
                 val edcPort = edcPortSpinner.selectedItem.toString()
@@ -1091,6 +1120,7 @@ class MainActivity : AppCompatActivity() {
                     .putString("paper_size", pSize)
                     .putString("printer_path", pPath)
                     .putBoolean("print_server_role", isServerRole)
+                    .putBoolean("enable_dual_display", isDualEnabled)
                     .putString("edc_model", edcModel)
                     .putString("edc_port", edcPort)
                     .putInt("edc_timeout_sec", edcTimeout)
@@ -1106,7 +1136,16 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 mainWebView.loadUrl(urls.first)
-                secondaryPresentation?.updateUrl(urls.second)
+                if (isDualEnabled) {
+                    if (secondaryPresentation == null) {
+                        setupSecondaryDisplay(urls.second)
+                    } else {
+                        secondaryPresentation?.updateUrl(urls.second)
+                    }
+                } else {
+                    secondaryPresentation?.dismiss()
+                    secondaryPresentation = null
+                }
                 dialog.dismiss()
             }
         }
